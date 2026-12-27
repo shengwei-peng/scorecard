@@ -40,10 +40,11 @@ const (
 )
 
 var (
-	errTarballNotFound  = errors.New("tarball not found")
-	errTarballCorrupted = errors.New("corrupted tarball")
-	errZipSlip          = errors.New("ZipSlip path detected")
-	errTooManyRedirects = errors.New("stopped after 10 redirects")
+	errTarballNotFound   = errors.New("tarball not found")
+	errTarballCorrupted  = errors.New("corrupted tarball")
+	errTarballHTTPStatus = errors.New("unexpected tarball HTTP status")
+	errZipSlip           = errors.New("ZipSlip path detected")
+	errTooManyRedirects  = errors.New("stopped after 10 redirects")
 )
 
 func extractAndValidateArchivePath(path, dest string) (string, error) {
@@ -71,6 +72,7 @@ type tarballHandler struct {
 	ctx         context.Context
 	repo        *gitlab.Project
 	repourl     *Repo
+	httpClient  *http.Client
 	commitSHA   string
 	tempDir     string
 	tempTarFile string
@@ -145,7 +147,7 @@ func (handler *tarballHandler) getTarball() error {
 	if err != nil {
 		return fmt.Errorf("os.CreateTemp: %w", err)
 	}
-	err = handler.apiFunction(url, tempDir, ciFile)
+	err = handler.fetchToFile(url, ciFile, false)
 	if err != nil {
 		return fmt.Errorf("gitlab.apiFunction: %w", err)
 	}
@@ -191,7 +193,11 @@ func checkTokenRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func (handler *tarballHandler) apiFunction(url, tempDir string, repoFile *os.File) error {
+func (handler *tarballHandler) apiFunction(url, _ string, repoFile *os.File) error {
+	return handler.fetchToFile(url, repoFile, true)
+}
+
+func (handler *tarballHandler) fetchToFile(url string, dst *os.File, requireOK bool) error {
 	req, err := http.NewRequestWithContext(handler.ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("http.NewRequestWithContext: %w", err)
@@ -204,8 +210,12 @@ func (handler *tarballHandler) apiFunction(url, tempDir string, repoFile *os.Fil
 	// PRIVATE-TOKEN would otherwise be replayed to whatever host we land on.
 	// Drop it once the redirect leaves the original host or scheme so the
 	// credential is never handed to a third party or sent over plain http.
-	// Copy the default client so any caller configuration is kept.
-	client := *http.DefaultClient
+	// Copy the client so any caller configuration is kept.
+	baseClient := handler.httpClient
+	if baseClient == nil {
+		baseClient = http.DefaultClient
+	}
+	client := *baseClient
 	client.CheckRedirect = checkTokenRedirect
 	resp, err := client.Do(req)
 	if err != nil {
@@ -213,12 +223,16 @@ func (handler *tarballHandler) apiFunction(url, tempDir string, repoFile *os.Fil
 	}
 	defer resp.Body.Close()
 
-	// Handler 400/404 errors.
-	switch resp.StatusCode {
-	case http.StatusNotFound, http.StatusBadRequest:
-		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
+	// A failed HTTP response is not a repository archive. Keep the existing
+	// missing-tarball behavior for 400/404, and propagate other non-200
+	// statuses when a strict 200 OK response is required.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+		return fmt.Errorf("%w: %s", errTarballNotFound, url)
 	}
-	if _, err := io.Copy(repoFile, resp.Body); err != nil {
+	if requireOK && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w %d: %s", errTarballHTTPStatus, resp.StatusCode, url)
+	}
+	if _, err := io.Copy(dst, resp.Body); err != nil {
 		// If the incoming tarball is corrupted or the server times out.
 		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
 	}
